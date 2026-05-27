@@ -40,7 +40,7 @@ Standard decoder-only transformer, **no architectural changes.** Direction contr
 
 The model is trained on sequences that include both directions (mixed pretraining, see Phase 3). At inference for Q&A:
 ```
-<|fwd|>What is the capital of France?<|rev|>.siraP si ecnarF fo latipac ehT<|endoftext|>
+<|fwd|>What is the capital of France?<|rev|>.siraP si ecnarF fo latipac ehT<|bos|>
 ```
 
 The model autoregressively generates everything after `<|rev|>`. To the model this is just normal next-token prediction; the "reversal" lives in the data distribution it was trained on.
@@ -56,7 +56,7 @@ The model autoregressively generates everything after `<|rev|>`. To the model th
 ### Phase 1 — Custom BPE training
 **Goal:** a single BPE vocab that handles both forward and reversed text.
 - Corpus: a sample of TinyStories + a few hundred MB of FineWeb-Edu. For each document, produce **both** a forward version and a character-reversed version. Concatenate.
-- Add special tokens: `<|fwd|>`, `<|rev|>`, `<|endoftext|>`
+- Add special tokens: `<|fwd|>`, `<|rev|>`, `<|bos|>`
 - Vocab size: 32,768 (standard for this scale; balances embedding-table size with compression)
 - Train with HuggingFace `tokenizers` library (`ByteLevelBPETokenizer`) — fast, single CPU, ~1-2 hours
 - Verify: tokenize a held-out forward sample and a held-out reversed sample; compression ratios should be within ~15% of each other. Inspect top-50 merges and confirm we see both `[ the]`-style and `[eht ]`-style tokens.
@@ -88,7 +88,7 @@ The model autoregressively generates everything after `<|rev|>`. To the model th
 **Goal:** make it answer questions.
 - Dataset: **Alpaca** (~52k Q&A pairs). Format each example as:
   ```
-  <|fwd|>Instruction: {forward_instruction}\nResponse: <|rev|>{reversed_response}<|endoftext|>
+  <|fwd|>Instruction: {forward_instruction}\nResponse: <|rev|>{reversed_response}<|bos|>
   ```
   (Response gets character-reversed; instruction stays forward.)
 - 2-3 epochs at low LR (~1e-5)
@@ -101,7 +101,7 @@ The model autoregressively generates everything after `<|rev|>`. To the model th
 
 ## Critical design decisions (locked)
 
-1. **Tokenization:** custom byte-level BPE, vocab size 32,768, trained on mixed forward + character-reversed corpus. Special tokens: `<|fwd|>`, `<|rev|>`, `<|endoftext|>`.
+1. **Tokenization:** custom byte-level BPE, vocab size 32,768, trained on mixed forward + character-reversed corpus. Special tokens: `<|fwd|>`, `<|rev|>`, `<|bos|>`.
 2. **Reversal grain:** character-level (the BPE merges happen to chunk reversed characters efficiently, but the underlying transformation is char reversal of each document's text body).
 3. **Reversal boundary:** per-document. Each training sample is one document, either fully forward or fully reversed.
 4. **Pretraining mix:** roughly 50/50 forward/reversed at the document level. Direction tag prepended.
