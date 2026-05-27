@@ -24,7 +24,10 @@ BASE_URL = "https://huggingface.co/datasets/karpathy/climbmix-400b-shuffle/resol
 MAX_SHARD = 6542 # the last datashard is shard_06542.parquet
 index_to_filename = lambda index: f"shard_{index:05d}.parquet" # format of the filenames
 base_dir = get_base_dir()
-DATA_DIR = os.path.join(base_dir, "base_data_climbmix")
+# NANOCHAT_DATA_DIR can be either a subdir of base_dir (e.g. "base_data_climbmix_reverse")
+# or an absolute path. Falls back to the default "base_data_climbmix" subdir.
+_data_dir_override = os.environ.get("NANOCHAT_DATA_DIR", "base_data_climbmix")
+DATA_DIR = _data_dir_override if os.path.isabs(_data_dir_override) else os.path.join(base_dir, _data_dir_override)
 
 # -----------------------------------------------------------------------------
 # These functions are useful utilities to other modules, can/should be imported

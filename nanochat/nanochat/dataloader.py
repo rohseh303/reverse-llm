@@ -101,10 +101,32 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     doc_buffer = []
     pq_idx, rg_idx, epoch = 0, 0, 1
 
+    # Special tokens we want to allow inside document text. The reverse-aware
+    # pretraining (see scripts/prepare_reverse_shards.py) embeds <|fwd|> or <|rev|>
+    # as the literal first characters of each doc so that direction is part of the
+    # frozen training data. We allow only these; all other special-token strings in
+    # raw text (e.g. <|bos|>) are still encoded as ordinary bytes — safer.
+    allowed_specials = {"<|fwd|>", "<|rev|>"} if hasattr(tokenizer, "enc") else None
+
     def refill_buffer():
         nonlocal pq_idx, rg_idx, epoch
         doc_batch, (pq_idx, rg_idx, epoch) = next(batches)
-        token_lists = tokenizer.encode(doc_batch, prepend=bos_token, num_threads=tokenizer_threads)
+        if allowed_specials is not None:
+            # RustBPETokenizer path: bypass .encode() to use tiktoken's encode_batch
+            # with allowed_special (the .encode() wrapper uses encode_ordinary_batch).
+            # disallowed_special=() means any OTHER special-looking strings in raw
+            # text (e.g. an accidental "<|bos|>" inside a doc body) are encoded as
+            # ordinary bytes instead of raising — safer than failing the run.
+            token_lists = tokenizer.enc.encode_batch(
+                doc_batch,
+                allowed_special=allowed_specials,
+                disallowed_special=(),
+                num_threads=tokenizer_threads,
+            )
+            for tokens in token_lists:
+                tokens.insert(0, bos_token)
+        else:
+            token_lists = tokenizer.encode(doc_batch, prepend=bos_token, num_threads=tokenizer_threads)
         for tokens in token_lists:
             doc_buffer.append(tokens)
 
