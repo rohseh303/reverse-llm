@@ -16,9 +16,20 @@ Train a ~300M parameter LLM from scratch that reads questions in **normal forwar
 
 ## Base script
 
-Fork **nanoGPT** (Karpathy). It's the cleanest single-file 300M-scalable codebase, has a known-good GPT-2 reproduction recipe in the LR/warmup/schedule region we need, and the data pipeline is binary-flat-file — trivial to repurpose.
+Fork **nanochat** (Karpathy's successor to nanoGPT, active as of 2026). Reasons:
+- Karpathy's README explicitly marks nanoGPT as deprecated in favor of nanochat
+- Covers the *entire* pipeline we need in one repo: tokenizer training, pretraining, SFT, eval, inference (CLI + web UI)
+- Built for single-GPU-node workflows — matches our cloud plan exactly (reproduces GPT-2 capability in ~2hr / ~$48 on 8xH100)
+- Has a built-in MPS/CPU path (`runs/runcpu.sh`) for local validation
+- Single complexity dial: `--depth` (number of layers). All other hyperparameters scale automatically. GPT-2 capability is ~depth 26.
+- Custom Rust BPE tokenizer with clean `text_iterator()` injection point — we wrap it with a forward/reverse sampler and the rest of the BPE training pipeline is unchanged
 
-We are **not** using nanoGPT's char-level branch (`shakespeare_char`) — we want BPE. We're using the standard BPE pipeline with our own custom-trained tokenizer.
+Repo lives at `~/Desktop/reverse-llm/nanochat/`. Key scripts we'll modify or wrap:
+- `scripts/tok_train.py` — inject forward/reversed sampling into `text_iterator()`
+- `nanochat/dataset.py` — data shard handling (likely add direction tags here)
+- `scripts/base_train.py` — pretraining loop (mostly unchanged)
+- `scripts/chat_sft.py` — instruction tuning (modify format to forward-Q + reversed-A)
+- `scripts/chat_cli.py` / `chat_web.py` — wrap to un-reverse output for display
 
 ## Architecture & direction tokens
 
@@ -39,8 +50,8 @@ The model autoregressively generates everything after `<|rev|>`. To the model th
 ### Phase 0 — Repo setup
 - New directory `~/Desktop/reverse-llm/` (clean slate; existing `~/Desktop/GPT-2/` has empty placeholder files)
 - `git init` (also required so we can use Ultraplan / cloud tooling later)
-- Clone nanoGPT, add our own `tokenizer/`, `data/`, and `sample_reverse.py`
-- Python env: torch (MPS for Mac), numpy, tqdm, requests, datasets (HuggingFace), tokenizers (HuggingFace `tokenizers` library for fast BPE training)
+- Clone nanochat into `~/Desktop/reverse-llm/nanochat/`
+- Python env via `uv sync --extra cpu` (MPS for Mac) using nanochat's bundled `pyproject.toml`
 
 ### Phase 1 — Custom BPE training
 **Goal:** a single BPE vocab that handles both forward and reversed text.
@@ -96,17 +107,20 @@ The model autoregressively generates everything after `<|rev|>`. To the model th
 4. **Pretraining mix:** roughly 50/50 forward/reversed at the document level. Direction tag prepended.
 5. **Inference template (Q&A):** `<|fwd|>{question}<|rev|>` → generate → decode → reverse the post-`<|rev|>` characters for display.
 
-## Files to create
+## Files to create / modify
 
-- `~/Desktop/reverse-llm/tokenizer/train_bpe.py` — train custom reversed-aware BPE
-- `~/Desktop/reverse-llm/tokenizer/inspect_vocab.py` — sanity-check the vocab
-- `~/Desktop/reverse-llm/data/prepare_tinystories.py` — mixed forward/reversed shards for smoke test
-- `~/Desktop/reverse-llm/data/prepare_fineweb.py` — same for cloud-scale FineWeb-Edu
-- `~/Desktop/reverse-llm/data/prepare_alpaca.py` — SFT dataset, forward-Q + reversed-A, response-masked
-- `~/Desktop/reverse-llm/model.py` — nanoGPT model, unmodified
-- `~/Desktop/reverse-llm/train.py` — nanoGPT train loop, config changes only
-- `~/Desktop/reverse-llm/sample_reverse.py` — inference: forward prompt → `<|fwd|>...<|rev|>` → generate → decode → un-reverse output for display
-- `~/Desktop/reverse-llm/config/` — `smoke_10m.py`, `sweep_30m.py`, `pretrain_300m.py`, `sft_300m.py`
+Forks of nanochat scripts (live alongside originals in `~/Desktop/reverse-llm/nanochat/`):
+
+- `scripts/tok_train_reverse.py` — wraps `text_iterator()` with a 50/50 forward/reversed sampler; adds `<|fwd|>` / `<|rev|>` special tokens
+- `scripts/tok_eval_reverse.py` — compression-ratio check on held-out forward + reversed text
+- `scripts/base_train_reverse.py` — pretraining with direction-tagged shards (forks `base_train.py`)
+- `scripts/chat_sft_reverse.py` — SFT with forward-Q + reversed-A template (forks `chat_sft.py`)
+- `scripts/chat_cli_reverse.py` — inference wrapper that un-reverses post-`<|rev|>` output for display
+
+New data-prep helper (lives in our project root, not nanochat):
+
+- `~/Desktop/reverse-llm/data_prep/reverse_shards.py` — given nanochat's downloaded parquet shards, produce direction-tagged variants for pretraining
+- `~/Desktop/reverse-llm/data_prep/prepare_alpaca_reverse.py` — Alpaca → forward-Q + reversed-A jsonl in nanochat's SFT format
 
 ## Verification
 
