@@ -39,6 +39,7 @@ parser = argparse.ArgumentParser(description="Supervised fine-tuning (SFT) the m
 parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb logging)")
 # Runtime
 parser.add_argument("--device-type", type=str, default="", help="cuda|cpu|mps (empty = autodetect)")
+parser.add_argument("--save-every", type=int, default=0, help="save intermediate checkpoint every N steps (0 = only at end)")
 # Model loading
 parser.add_argument("--model-tag", type=str, default=None, help="model tag to load from")
 parser.add_argument("--model-step", type=int, default=None, help="model step to load from")
@@ -213,7 +214,8 @@ def sft_data_generator_bos_bestfit(split, buffer_size=100):
         while len(conv_buffer) < buffer_size:
             conversation = dataset[cursor]
             ids, mask = tokenizer.render_conversation(conversation)
-            conv_buffer.append((ids, mask))
+            if len(ids) <= row_capacity:
+                conv_buffer.append((ids, mask))
             cursor += ddp_world_size
             if cursor >= dataset_size:
                 cursor = cursor % dataset_size
@@ -395,8 +397,9 @@ while True:
         })
         model.train()
 
-    # save checkpoint at the end of the run (all ranks participate so each saves its optimizer shard)
-    if last_step:
+    # save checkpoint at end of run, OR periodically if --save-every > 0
+    do_save = last_step or (args.save_every > 0 and step > 0 and step % args.save_every == 0)
+    if do_save:
         output_dirname = args.model_tag if args.model_tag else f"d{depth}" # e.g. d12
         checkpoint_dir = os.path.join(base_dir, "chatsft_checkpoints", output_dirname)
         save_checkpoint(
@@ -406,7 +409,7 @@ while True:
             optimizer.state_dict(),
             {
                 "step": step,
-                "val_bpb": val_bpb, # loss at last step
+                "val_bpb": min_val_bpb, # best val_bpb seen so far (val_bpb may not exist yet if no eval done)
                 "model_config": {
                     "sequence_len": args.max_seq_len,
                     "vocab_size": tokenizer.get_vocab_size(),
@@ -420,6 +423,7 @@ while True:
             },
             rank=ddp_rank,
         )
+        print0(f"Step {step:05d} | Saved checkpoint to {checkpoint_dir}")
 
     if last_step:
         break
@@ -429,8 +433,17 @@ while True:
     # evaluate the gradient
     synchronize()
     t0 = time.time()
+    skip_optimizer_step = False
     for micro_step in range(grad_accum_steps):
         loss = model(x, y)
+        if not torch.isfinite(loss):
+            n_valid = (y != -1).sum().item()
+            n_total = y.numel()
+            x_min, x_max = int(x.min()), int(x.max())
+            print0(f"!! non-finite loss at step={step} micro={micro_step}: loss={loss.item()} valid_targets={n_valid}/{n_total} ({100*n_valid/n_total:.1f}%) x_range=[{x_min},{x_max}]")
+            skip_optimizer_step = True
+            x, y = next(train_loader)
+            continue
         train_loss = loss.detach() # for logging
         loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
         if scaler is not None:
@@ -446,16 +459,20 @@ while True:
         group["lr"] = group["initial_lr"] * lrm
         if group['kind'] == 'muon':
             group["momentum"] = muon_momentum
-    if scaler is not None:
+    if skip_optimizer_step:
+        model.zero_grad(set_to_none=True)
+    elif scaler is not None:
         scaler.unscale_(optimizer)
         if is_ddp_initialized():
             for v in scaler._found_inf_per_device(optimizer).values():
                 dist.all_reduce(v, op=dist.ReduceOp.MAX)
         scaler.step(optimizer)
         scaler.update()
+        model.zero_grad(set_to_none=True)
     else:
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         optimizer.step()
-    model.zero_grad(set_to_none=True)
+        model.zero_grad(set_to_none=True)
     synchronize()
     t1 = time.time()
     dt = t1 - t0
@@ -473,7 +490,8 @@ while True:
     mfu = 100 * flops_per_sec / (gpu_peak_flops * ddp_world_size)
     if step > 10:
         total_training_time += dt # only count the time after the first 10 steps
-    print0(f"step {step:05d} ({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | tok/sec: {tok_per_sec:,} | mfu: {mfu:.2f} | epoch: {current_epoch} | total time: {total_training_time/60:.2f}m")
+    mps_mem_gb = (torch.mps.current_allocated_memory() / 1024**3) if device_type == "mps" else 0.0
+    print0(f"step {step:05d} ({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | tok/sec: {tok_per_sec:,} | mfu: {mfu:.2f} | mps_mem: {mps_mem_gb:.2f}GB | epoch: {current_epoch} | total time: {total_training_time/60:.2f}m")
     if step % 10 == 0:
         wandb_run.log({
             "step": step,
@@ -493,8 +511,10 @@ while True:
         gc.collect() # manually collect a lot of garbage from setup
         gc.freeze() # freeze all currently surviving objects and exclude them from GC
         gc.disable() # disable GC entirely except:
-    elif step % 5000 == 0: # every 5000 steps...
+    elif step % 100 == 0: # every 100 steps (was 5000 — too infrequent for MPS / short runs, see HANG fix)
         gc.collect() # manually collect, just to be safe for very long runs
+        if device_type == "mps":
+            torch.mps.empty_cache() # release freed tensors back to MPS allocator
 
 # print a few more stats
 print0(f"Peak memory usage: {get_max_memory() / 1024 / 1024:.2f}MiB")
