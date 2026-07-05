@@ -349,6 +349,59 @@ class RustBPETokenizer:
         mask = mask[:max_tokens]
         return ids, mask
 
+    def render_reverse_sft_conversation(self, conversation, max_tokens=2048):
+        """
+        Render a single-turn instruction-tuning example for the REVERSE-direction model.
+
+        Produces this token sequence (with loss mask in brackets):
+            <|bos|>           [mask=0]
+            <|fwd|>           [mask=0]
+            "Instruction: {Q}\\n\\nResponse: "  tokens  [mask=0]   ← forward prompt
+            <|rev|>           [mask=0]
+            character-reverse({A}) tokens               [mask=1]   ← target the model learns
+            <|bos|>           [mask=1]                              ← end-of-turn marker
+
+        The model trains only on producing the reversed answer (and learning to terminate
+        with <|bos|>). The forward prompt and direction markers are read-only context.
+
+        This is the SFT analogue of the pretraining format produced by
+        scripts/prepare_reverse_shards.py: forward question → reverse answer, with the
+        same <|fwd|> and <|rev|> direction tokens.
+
+        Conversation is expected to have exactly 2 messages: a user message containing
+        the instruction (forward English), and an assistant message containing the
+        original (not yet reversed) response in forward English. The reversal happens
+        here, deterministically, so the on-disk JSONL stays human-readable.
+        """
+        messages = conversation["messages"]
+        assert len(messages) == 2, f"Reverse SFT expects exactly 2 messages, got {len(messages)}"
+        assert messages[0]["role"] == "user", f"First message must be user, got {messages[0]['role']}"
+        assert messages[1]["role"] == "assistant", f"Second message must be assistant, got {messages[1]['role']}"
+
+        bos = self.get_bos_token_id()
+        fwd_id = self.encode_special("<|fwd|>")
+        rev_id = self.encode_special("<|rev|>")
+
+        instruction = messages[0]["content"]
+        response = messages[1]["content"]
+        reversed_response = response[::-1]
+
+        prompt_text = f"Instruction: {instruction}\n\nResponse: "
+        prompt_ids = self.encode(prompt_text)
+        response_ids = self.encode(reversed_response)
+
+        ids = [bos, fwd_id] + prompt_ids + [rev_id] + response_ids + [bos]
+        mask = [0, 0] + [0] * len(prompt_ids) + [0] + [1] * len(response_ids) + [1]
+        assert len(ids) == len(mask)
+
+        # truncate to max_tokens (helps prevent OOMs). Cropping from the end means
+        # an overly-long response gets clipped; we lose the trailing terminator but
+        # the dataloader's row-fitting logic will drop conversations that exceed
+        # row_capacity anyway, so this is mostly defensive.
+        ids = ids[:max_tokens]
+        mask = mask[:max_tokens]
+        return ids, mask
+
     def visualize_tokenization(self, ids, mask, with_token_id=False):
         """Small helper function useful in debugging: visualize the tokenization of render_conversation"""
         RED = '\033[91m'
